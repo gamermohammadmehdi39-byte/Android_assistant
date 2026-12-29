@@ -39,9 +39,14 @@ jobs:
           mkdir -p "${MODEL_DEST}"
           cp -r "/tmp/vosk-extract/${MODEL_NAME}/." "${MODEL_DEST}/"
 
+          if [ ! -f "${MODEL_DEST}/uuid" ]; then
+            echo "${MODEL_NAME}" > "${MODEL_DEST}/uuid"
+          fi
+
           rm -rf "/tmp/${MODEL_NAME}.zip" /tmp/vosk-extract
 
           test -f "${MODEL_DEST}/uuid"
+          test -f "${MODEL_DEST}/am/final.mdl"
           ls -la "${MODEL_DEST}"
 
       - name: Build Debug APK
