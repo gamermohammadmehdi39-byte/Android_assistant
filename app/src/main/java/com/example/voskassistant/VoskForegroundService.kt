@@ -6,14 +6,22 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.hardware.camera2.CameraAccessException
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.media.ToneGenerator
+import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.provider.AlarmClock
+import android.provider.MediaStore
+import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
@@ -298,11 +306,49 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
 
         val response = when {
             text.contains("where are you") ->
-                "I am right here in your pocket, bro! Tell me what you need."
+                "I am right here in your pocket, bro! What do you need?"
+
+            text.contains("flashlight on") || text.contains("torch on") ->
+                setFlashlight(true)
+
+            text.contains("flashlight off") || text.contains("torch off") ->
+                setFlashlight(false)
+
+            text.contains("open camera") ->
+                openCamera()
+
+            text.contains("set alarm") ->
+                setAlarmFromCommand(text)
+
+            text.contains("battery") ->
+                getBatteryStatus()
+
+            text.contains("wifi") || text.contains("wi fi") || text.contains("wi-fi") ->
+                openWifiSettings()
+
+            text.contains("bluetooth") ->
+                openBluetoothSettings()
+
             text.contains("time") -> {
                 val formattedTime = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
                 "The current time is $formattedTime"
             }
+
+            text.contains("date") -> {
+                val formattedDate = SimpleDateFormat("EEEE, MMMM d, yyyy", Locale.getDefault()).format(Date())
+                "Today is $formattedDate"
+            }
+
+            text.startsWith("open ") -> {
+                val appName = text.removePrefix("open ").trim()
+                openInstalledApp(appName)
+            }
+
+            text.contains(" open ") -> {
+                val appName = text.substringAfter(" open ").trim()
+                openInstalledApp(appName)
+            }
+
             else -> "I heard you say $text"
         }
 
@@ -310,6 +356,229 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
         _statusText.value = response
         speakText(response, UTTERANCE_RESPONSE)
     }
+
+    private fun setFlashlight(enabled: Boolean): String {
+        val cameraManager = getSystemService(CameraManager::class.java)
+        return try {
+            val cameraId = cameraManager.cameraIdList.firstOrNull { id ->
+                val chars = cameraManager.getCameraCharacteristics(id)
+                val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                val isBack = chars.get(CameraCharacteristics.LENS_FACING) ==
+                    CameraCharacteristics.LENS_FACING_BACK
+                hasFlash && isBack
+            } ?: cameraManager.cameraIdList.firstOrNull { id ->
+                cameraManager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            }
+
+            if (cameraId == null) {
+                "Sorry bro, I couldn't find a flashlight on this device."
+            } else {
+                cameraManager.setTorchMode(cameraId, enabled)
+                if (enabled) "Flashlight is on, bro." else "Turned off the flashlight."
+            }
+        } catch (e: CameraAccessException) {
+            Log.e(TAG, "CameraAccessException while toggling flashlight", e)
+            "Sorry bro, I couldn't control the flashlight right now."
+        } catch (e: SecurityException) {
+            Log.e(TAG, "Camera permission missing for flashlight", e)
+            "Please allow camera permission to use the flashlight, bro."
+        } catch (e: IllegalArgumentException) {
+            Log.e(TAG, "Invalid camera ID for flashlight", e)
+            "Sorry bro, the flashlight is unavailable."
+        }
+    }
+
+    private fun openCamera(): String {
+        val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (safeStartActivity(intent)) {
+            "Opening camera."
+        } else {
+            "Sorry bro, I couldn't open the camera."
+        }
+    }
+
+    private fun openInstalledApp(rawAppName: String): String {
+        if (rawAppName.isBlank()) {
+            return "Sorry bro, which app should I open?"
+        }
+
+        if (rawAppName == "settings" || rawAppName == "setting") {
+            val settingsIntent = Intent(Settings.ACTION_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            return if (safeStartActivity(settingsIntent)) {
+                "Opening settings."
+            } else {
+                "Sorry bro, I couldn't open settings."
+            }
+        }
+
+        val normalizedQuery = normalizeAppText(rawAppName)
+        val launcherIntent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+        }
+
+        val pm = packageManager
+        val installedApps = pm.queryIntentActivities(launcherIntent, 0)
+
+        val exactMatch = installedApps.firstOrNull { resolveInfo ->
+            val label = resolveInfo.loadLabel(pm).toString()
+            normalizeAppText(label) == normalizedQuery
+        }
+
+        val partialMatch = exactMatch ?: installedApps.firstOrNull { resolveInfo ->
+            val normalizedLabel = normalizeAppText(resolveInfo.loadLabel(pm).toString())
+            normalizedLabel.contains(normalizedQuery) ||
+                (normalizedQuery.length >= 3 && normalizedQuery.contains(normalizedLabel))
+        }
+
+        if (partialMatch == null) {
+            return "Sorry bro, I couldn't find that app."
+        }
+
+        val launchIntent = pm.getLaunchIntentForPackage(partialMatch.activityInfo.packageName)
+            ?.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+            ?: return "Sorry bro, I couldn't find that app."
+
+        return if (safeStartActivity(launchIntent)) {
+            "Opening $rawAppName."
+        } else {
+            "Sorry bro, I couldn't find that app."
+        }
+    }
+
+    private fun getBatteryStatus(): String {
+        val batteryManager = getSystemService(BatteryManager::class.java)
+        val level = batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        return if (level in 0..100) {
+            "Your battery is at $level percent, bro."
+        } else {
+            "Sorry bro, I couldn't read the battery level."
+        }
+    }
+
+    private fun openWifiSettings(): String {
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Intent(Settings.Panel.ACTION_WIFI)
+        } else {
+            Intent(Settings.ACTION_WIFI_SETTINGS)
+        }.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
+        return if (safeStartActivity(intent)) {
+            "Opening settings."
+        } else {
+            val fallback = Intent(Settings.ACTION_WIFI_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (safeStartActivity(fallback)) "Opening settings." else "Sorry bro, I couldn't open Wi-Fi settings."
+        }
+    }
+
+    private fun openBluetoothSettings(): String {
+        val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (safeStartActivity(intent)) {
+            "Opening settings."
+        } else {
+            "Sorry bro, I couldn't open Bluetooth settings."
+        }
+    }
+
+    private fun setAlarmFromCommand(text: String): String {
+        val parsed = parseAlarmTime(text)
+            ?: return "Sorry bro, I didn't catch the alarm time."
+
+        val (hour, minute) = parsed
+        val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+            putExtra(AlarmClock.EXTRA_HOUR, hour)
+            putExtra(AlarmClock.EXTRA_MINUTES, minute)
+            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
+        return if (safeStartActivity(intent)) {
+            "Alarm set, bro."
+        } else {
+            "Sorry bro, I couldn't set the alarm."
+        }
+    }
+
+    private fun parseAlarmTime(text: String): Pair<Int, Int>? {
+        val afterFor = when {
+            text.contains(" for ") -> text.substringAfter(" for ").trim()
+            else -> text.substringAfter("set alarm").trim()
+        }
+
+        val isPm = Regex("\\b(pm|p\\s+m|evening|night|afternoon)\\b").containsMatchIn(afterFor)
+        val isAm = Regex("\\b(am|a\\s+m|morning)\\b").containsMatchIn(afterFor)
+
+        val cleaned = afterFor
+            .replace(Regex("\\b(o'clock|oclock|clock|am|pm|a\\s+m|p\\s+m|in|the|morning|evening|night|afternoon)\\b"), " ")
+            .replace(":", " ")
+            .trim()
+
+        val tokens = cleaned.split(Regex("\\s+")).filter { it.isNotBlank() }
+        val numbers = mutableListOf<Int>()
+        var i = 0
+        while (i < tokens.size) {
+            val digit = tokens[i].toIntOrNull()
+            if (digit != null) {
+                numbers.add(digit)
+                i++
+                continue
+            }
+
+            val wordVal = NUMBER_WORDS[tokens[i]]
+            if (wordVal != null) {
+                // Combine tens + ones like "twenty five" or "forty five"
+                if (wordVal in listOf(20, 30, 40, 50) && i + 1 < tokens.size) {
+                    val ones = NUMBER_WORDS[tokens[i + 1]]
+                    if (ones != null && ones in 1..9) {
+                        numbers.add(wordVal + ones)
+                        i += 2
+                        continue
+                    }
+                }
+                numbers.add(wordVal)
+            }
+            i++
+        }
+
+        if (numbers.isEmpty()) return null
+
+        var hour = numbers[0]
+        val minute = if (numbers.size >= 2 && numbers[1] in 0..59) numbers[1] else 0
+
+        if (isPm && hour in 1..11) {
+            hour += 12
+        } else if (isAm && hour == 12) {
+            hour = 0
+        }
+
+        if (hour !in 0..23) return null
+        return hour to minute
+    }
+
+    private fun normalizeAppText(input: String): String =
+        input.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "")
+
+    private fun safeStartActivity(intent: Intent): Boolean =
+        try {
+            startActivity(intent)
+            true
+        } catch (e: ActivityNotFoundException) {
+            Log.e(TAG, "No activity found for intent: $intent", e)
+            false
+        } catch (e: SecurityException) {
+            Log.e(TAG, "SecurityException starting intent: $intent", e)
+            false
+        }
 
     private fun speakText(text: String, utteranceId: String) {
         val engine = tts
@@ -538,6 +807,36 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
         private const val BEEP_DURATION_MS = 150
         private const val UTTERANCE_WAKE = "utterance_wake"
         private const val UTTERANCE_RESPONSE = "utterance_response"
+
+        private val NUMBER_WORDS = mapOf(
+            "zero" to 0,
+            "oh" to 0,
+            "one" to 1,
+            "two" to 2,
+            "to" to 2,
+            "too" to 2,
+            "three" to 3,
+            "four" to 4,
+            "five" to 5,
+            "six" to 6,
+            "seven" to 7,
+            "eight" to 8,
+            "nine" to 9,
+            "ten" to 10,
+            "eleven" to 11,
+            "twelve" to 12,
+            "thirteen" to 13,
+            "fourteen" to 14,
+            "fifteen" to 15,
+            "sixteen" to 16,
+            "seventeen" to 17,
+            "eighteen" to 18,
+            "nineteen" to 19,
+            "twenty" to 20,
+            "thirty" to 30,
+            "forty" to 40,
+            "fifty" to 50
+        )
 
         const val ACTION_START = "com.example.voskassistant.ACTION_START"
         const val ACTION_STOP = "com.example.voskassistant.ACTION_STOP"

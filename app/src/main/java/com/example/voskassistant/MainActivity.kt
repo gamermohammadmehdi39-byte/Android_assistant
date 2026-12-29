@@ -68,6 +68,11 @@ class MainActivity : AppCompatActivity() {
         if (!hasMicPermission()) {
             toRequest += Manifest.permission.RECORD_AUDIO
         }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            toRequest += Manifest.permission.CAMERA
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
             != PackageManager.PERMISSION_GRANTED
