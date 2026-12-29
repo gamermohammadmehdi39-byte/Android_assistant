@@ -15,6 +15,11 @@
     <uses-permission android:name="android.permission.CALL_PHONE" />
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
 
+    <!-- Background app launching and persistence permissions -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
     <!-- Keep app installable on devices without rear camera/flash -->
     <uses-feature
         android:name="android.hardware.camera"
@@ -23,14 +28,17 @@
         android:name="android.hardware.camera.flash"
         android:required="false" />
 
-    <!-- Package visibility for launching installed apps, camera, and alarms (Android 11+) -->
+    <!-- Package visibility for camera and launching installed apps (Android 11+) -->
     <queries>
+        <intent>
+            <action android:name="android.media.action.IMAGE_CAPTURE" />
+        </intent>
+        <intent>
+            <action android:name="android.media.action.STILL_IMAGE_CAMERA" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
-        </intent>
-        <intent>
-            <action android:name="android.media.action.IMAGE_CAPTURE" />
         </intent>
         <intent>
             <action android:name="android.intent.action.SET_ALARM" />

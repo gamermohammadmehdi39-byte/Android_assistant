@@ -19,7 +19,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
-import android.provider.AlarmClock
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
@@ -28,6 +28,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.google.mediapipe.tasks.genai.llminference.LlmInference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -49,6 +50,7 @@ import org.vosk.Recognizer
 import org.vosk.android.RecognitionListener
 import org.vosk.android.SpeechService
 import org.vosk.android.StorageService
+import java.io.File
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -65,13 +67,16 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var initJob: Job? = null
+    private var llmInitJob: Job? = null
     private var listeningTimeoutJob: Job? = null
+    private var partialStableJob: Job? = null
 
     private var model: Model? = null
     private var recognizer: Recognizer? = null
     private var speechService: SpeechService? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var tts: TextToSpeech? = null
+    private var llmInference: LlmInference? = null
 
     @Volatile
     private var assistantState: AssistantState = AssistantState.IDLE
@@ -82,6 +87,15 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
     @Volatile
     private var isSpeaking: Boolean = false
 
+    @Volatile
+    private var isTorchOn: Boolean = false
+
+    @Volatile
+    private var lastCommandTimeMs: Long = 0L
+
+    @Volatile
+    private var lastPartialText: String = ""
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -89,6 +103,7 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
         LibVosk.setLogLevel(LogLevel.INFO)
         createNotificationChannel()
         initTextToSpeech()
+        loadLlmModelAsync()
     }
 
     private fun initTextToSpeech() {
@@ -141,10 +156,46 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
         Log.i(TAG, "TextToSpeech initialized with English locale.")
     }
 
+    private fun loadLlmModelAsync() {
+        llmInitJob?.cancel()
+        llmInitJob = serviceScope.launch {
+            val modelFile = File(filesDir, LLM_MODEL_FILENAME)
+            if (!modelFile.exists() || modelFile.length() == 0L) {
+                Log.i(TAG, "No offline LLM model found at ${modelFile.absolutePath}")
+                _aiBrainReady.value = false
+                return@launch
+            }
+
+            try {
+                llmInference?.close()
+                llmInference = null
+
+                val options = LlmInference.LlmInferenceOptions.builder()
+                    .setModelPath(modelFile.absolutePath)
+                    .setMaxTokens(256)
+                    .build()
+
+                llmInference = LlmInference.createFromOptions(applicationContext, options)
+                _aiBrainReady.value = true
+                Log.i(TAG, "Offline MediaPipe LLM loaded from ${modelFile.absolutePath}")
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to initialize MediaPipe LlmInference", e)
+                llmInference = null
+                _aiBrainReady.value = false
+            }
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_RELOAD_MODEL -> {
+                loadLlmModelAsync()
+                return START_STICKY
+            }
         }
 
         if (!hasRecordAudioPermission()) {
@@ -205,7 +256,7 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
             _statusText.value = "Error: ${e.message ?: "model init failed"}"
             withContext(Dispatchers.Main) { stopSelf() }
         } catch (e: Exception) {
-            Log.e(TAG, "Unexpected error starting Vosk assistant", e)
+            Log.e(TAG, "Unexpected error starting Hola Amigo assistant", e)
             _statusText.value = "Error: ${e.message ?: "unexpected failure"}"
             withContext(Dispatchers.Main) { stopSelf() }
         }
@@ -240,13 +291,28 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
         Log.d(TAG, "Partial [$assistantState]: $partial")
         when (assistantState) {
             AssistantState.IDLE -> {
-                if (partial.contains(WAKE_WORD)) {
+                if (isWakeWordMatch(partial)) {
                     onWakeWordDetected()
                 }
             }
             AssistantState.LISTENING -> {
-                // Keep the 6-second window open while the user is actively speaking
+                // Keep the 7-second window open while the user is actively speaking
                 startListeningTimeout()
+
+                if (partial != lastPartialText) {
+                    lastPartialText = partial
+                    partialStableJob?.cancel()
+                    partialStableJob = serviceScope.launch {
+                        delay(STABLE_PARTIAL_DELAY_MS)
+                        if (assistantState == AssistantState.LISTENING &&
+                            !isSpeaking &&
+                            lastPartialText == partial
+                        ) {
+                            Log.i(TAG, "Stable partial command: $partial")
+                            handleCommand(partial)
+                        }
+                    }
+                }
             }
         }
     }
@@ -272,53 +338,97 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
     private fun handleFinalText(text: String) {
         when (assistantState) {
             AssistantState.IDLE -> {
-                if (text.contains(WAKE_WORD)) {
+                if (isWakeWordMatch(text)) {
                     onWakeWordDetected()
                 }
             }
             AssistantState.LISTENING -> {
+                partialStableJob?.cancel()
+                partialStableJob = null
+                lastPartialText = ""
                 handleCommand(text)
             }
         }
     }
 
+    private fun isWakeWordMatch(normalizedText: String): Boolean =
+        WAKE_WORD_VARIANTS.any { variant -> normalizedText.contains(variant) }
+
     private fun onWakeWordDetected() {
         if (isSpeaking || assistantState != AssistantState.IDLE) return
 
-        Log.i(TAG, "Wake word \"$WAKE_WORD\" detected.")
+        Log.i(TAG, "Wake word detected.")
         isSpeaking = true
         pauseMic()
         _statusText.value = "Wake word detected…"
 
         serviceScope.launch {
             playBeep()
-            speakText("Yes bro?", UTTERANCE_WAKE)
+            speakText("Sí amigo! What do you need?", UTTERANCE_WAKE)
         }
     }
 
-    private fun handleCommand(text: String) {
-        if (isSpeaking) return
+    private fun handleCommand(rawText: String) {
+        val text = rawText.trim().lowercase(Locale.ROOT)
+        if (text.isEmpty() || isSpeaking || assistantState != AssistantState.LISTENING) return
+
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastCommandTimeMs < COMMAND_COOLDOWN_MS) {
+            Log.d(TAG, "Ignoring command during cooldown: $text")
+            return
+        }
+        lastCommandTimeMs = now
+
+        partialStableJob?.cancel()
+        partialStableJob = null
+        lastPartialText = ""
 
         listeningTimeoutJob?.cancel()
         listeningTimeoutJob = null
         isSpeaking = true
         pauseMic()
 
-        val response = when {
-            text.contains("where are you") ->
-                "I am right here in your pocket, bro! What do you need?"
+        // Priority 1: Instant Offline Device Actions
+        val deviceActionResponse = matchDeviceAction(text)
+        if (deviceActionResponse != null) {
+            Log.i(TAG, "Device action \"$text\" -> \"$deviceActionResponse\"")
+            _statusText.value = deviceActionResponse
+            speakText(deviceActionResponse, UTTERANCE_RESPONSE)
+            return
+        }
 
-            text.contains("flashlight on") || text.contains("torch on") ->
+        // Priority 2: Offline AI Brain Answers (MediaPipe LlmInference)
+        _statusText.value = "Thinking…"
+        serviceScope.launch {
+            val aiResponse = askOfflineBrain(text)
+            Log.i(TAG, "AI Brain \"$text\" -> \"$aiResponse\"")
+            _statusText.value = aiResponse
+            speakText(aiResponse, UTTERANCE_RESPONSE)
+        }
+    }
+
+    private fun matchDeviceAction(text: String): String? {
+        val hasLightWord = text.contains("flashlight") ||
+            text.contains("flash light") ||
+            text.contains("torch") ||
+            text.contains("light")
+
+        val hasOnWord = Regex("\\b(on|start|open)\\b").containsMatchIn(text)
+        val hasOffWord = Regex("\\b(off|of|stop|close)\\b").containsMatchIn(text)
+
+        return when {
+            text.contains("where are you") ->
+                "I am right here in your pocket, amigo! Ready when you are."
+
+            hasLightWord && hasOnWord ->
                 setFlashlight(true)
 
-            text.contains("flashlight off") || text.contains("torch off") ->
+            (hasLightWord && hasOffWord) ||
+                (isTorchOn && (text == "off" || text == "turn off" || text.contains("turn off"))) ->
                 setFlashlight(false)
 
-            text.contains("open camera") ->
+            text.contains("open camera") || text.contains("camera") ->
                 openCamera()
-
-            text.contains("set alarm") ->
-                setAlarmFromCommand(text)
 
             text.contains("battery") ->
                 getBatteryStatus()
@@ -349,12 +459,31 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
                 openInstalledApp(appName)
             }
 
-            else -> "I heard you say $text"
+            else -> null
+        }
+    }
+
+    private suspend fun askOfflineBrain(spokenText: String): String = withContext(Dispatchers.IO) {
+        val engine = llmInference
+        if (engine == null) {
+            return@withContext "My AI brain file isn't loaded yet, amigo. Open the app and select a model file."
         }
 
-        Log.i(TAG, "Command=\"$text\" -> Response=\"$response\"")
-        _statusText.value = response
-        speakText(response, UTTERANCE_RESPONSE)
+        return@withContext try {
+            val prompt =
+                "You are Amigo, a helpful, witty Siri-like offline voice assistant. " +
+                    "Reply in 1 to 2 short spoken sentences without markdown or emojis. " +
+                    "User: $spokenText\nAssistant:"
+            val rawReply = engine.generateResponse(prompt).orEmpty()
+            val cleaned = rawReply
+                .replace(Regex("[*`#_]"), "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (cleaned.isNotEmpty()) cleaned else "Sorry amigo, I didn't catch a response."
+        } catch (e: Exception) {
+            Log.e(TAG, "Offline LLM inference failed", e)
+            "Sorry amigo, my offline brain ran into an error."
+        }
     }
 
     private fun setFlashlight(enabled: Boolean): String {
@@ -372,37 +501,46 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
             }
 
             if (cameraId == null) {
-                "Sorry bro, I couldn't find a flashlight on this device."
+                "Sorry amigo, I couldn't find a flashlight on this device."
             } else {
                 cameraManager.setTorchMode(cameraId, enabled)
-                if (enabled) "Flashlight is on, bro." else "Turned off the flashlight."
+                isTorchOn = enabled
+                if (enabled) "Flashlight is on, amigo." else "Turned off the flashlight."
             }
         } catch (e: CameraAccessException) {
             Log.e(TAG, "CameraAccessException while toggling flashlight", e)
-            "Sorry bro, I couldn't control the flashlight right now."
+            "Sorry amigo, I couldn't control the flashlight right now."
         } catch (e: SecurityException) {
             Log.e(TAG, "Camera permission missing for flashlight", e)
-            "Please allow camera permission to use the flashlight, bro."
+            "Please allow camera permission to use the flashlight, amigo."
         } catch (e: IllegalArgumentException) {
             Log.e(TAG, "Invalid camera ID for flashlight", e)
-            "Sorry bro, the flashlight is unavailable."
+            "Sorry amigo, the flashlight is unavailable."
         }
     }
 
     private fun openCamera(): String {
-        val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val backgroundFlags = Intent.FLAG_ACTIVITY_NEW_TASK or
+            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+            Intent.FLAG_ACTIVITY_SINGLE_TOP
+
+        val stillCameraIntent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
+            addFlags(backgroundFlags)
         }
-        return if (safeStartActivity(intent)) {
+        val captureFallbackIntent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+            addFlags(backgroundFlags)
+        }
+
+        return if (safeStartActivity(stillCameraIntent) || safeStartActivity(captureFallbackIntent)) {
             "Opening camera."
         } else {
-            "Sorry bro, I couldn't open the camera."
+            "Sorry amigo, I couldn't open the camera."
         }
     }
 
     private fun openInstalledApp(rawAppName: String): String {
         if (rawAppName.isBlank()) {
-            return "Sorry bro, which app should I open?"
+            return "Sorry amigo, which app should I open?"
         }
 
         if (rawAppName == "settings" || rawAppName == "setting") {
@@ -412,11 +550,17 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
             return if (safeStartActivity(settingsIntent)) {
                 "Opening settings."
             } else {
-                "Sorry bro, I couldn't open settings."
+                "Sorry amigo, I couldn't open settings."
             }
         }
 
-        val normalizedQuery = normalizeAppText(rawAppName)
+        val normalizedQuery = normalizeAppText(rawAppName).let { normalized ->
+            when (normalized) {
+                "whatsup" -> "whatsapp"
+                else -> normalized
+            }
+        }
+
         val launcherIntent = Intent(Intent.ACTION_MAIN).apply {
             addCategory(Intent.CATEGORY_LAUNCHER)
         }
@@ -425,8 +569,7 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
         val installedApps = pm.queryIntentActivities(launcherIntent, 0)
 
         val exactMatch = installedApps.firstOrNull { resolveInfo ->
-            val label = resolveInfo.loadLabel(pm).toString()
-            normalizeAppText(label) == normalizedQuery
+            normalizeAppText(resolveInfo.loadLabel(pm).toString()) == normalizedQuery
         }
 
         val partialMatch = exactMatch ?: installedApps.firstOrNull { resolveInfo ->
@@ -436,17 +579,17 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
         }
 
         if (partialMatch == null) {
-            return "Sorry bro, I couldn't find that app."
+            return "Sorry amigo, I couldn't find that app."
         }
 
         val launchIntent = pm.getLaunchIntentForPackage(partialMatch.activityInfo.packageName)
             ?.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-            ?: return "Sorry bro, I couldn't find that app."
+            ?: return "Sorry amigo, I couldn't find that app."
 
         return if (safeStartActivity(launchIntent)) {
             "Opening $rawAppName."
         } else {
-            "Sorry bro, I couldn't find that app."
+            "Sorry amigo, I couldn't find that app."
         }
     }
 
@@ -454,9 +597,9 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
         val batteryManager = getSystemService(BatteryManager::class.java)
         val level = batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
         return if (level in 0..100) {
-            "Your battery is at $level percent, bro."
+            "Your battery is at $level percent, amigo."
         } else {
-            "Sorry bro, I couldn't read the battery level."
+            "Sorry amigo, I couldn't read the battery level."
         }
     }
 
@@ -470,12 +613,12 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
         }
 
         return if (safeStartActivity(intent)) {
-            "Opening settings."
+            "Opening Wi-Fi settings."
         } else {
             val fallback = Intent(Settings.ACTION_WIFI_SETTINGS).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            if (safeStartActivity(fallback)) "Opening settings." else "Sorry bro, I couldn't open Wi-Fi settings."
+            if (safeStartActivity(fallback)) "Opening Wi-Fi settings." else "Sorry amigo, I couldn't open Wi-Fi settings."
         }
     }
 
@@ -484,85 +627,10 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return if (safeStartActivity(intent)) {
-            "Opening settings."
+            "Opening Bluetooth settings."
         } else {
-            "Sorry bro, I couldn't open Bluetooth settings."
+            "Sorry amigo, I couldn't open Bluetooth settings."
         }
-    }
-
-    private fun setAlarmFromCommand(text: String): String {
-        val parsed = parseAlarmTime(text)
-            ?: return "Sorry bro, I didn't catch the alarm time."
-
-        val (hour, minute) = parsed
-        val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
-            putExtra(AlarmClock.EXTRA_HOUR, hour)
-            putExtra(AlarmClock.EXTRA_MINUTES, minute)
-            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-
-        return if (safeStartActivity(intent)) {
-            "Alarm set, bro."
-        } else {
-            "Sorry bro, I couldn't set the alarm."
-        }
-    }
-
-    private fun parseAlarmTime(text: String): Pair<Int, Int>? {
-        val afterFor = when {
-            text.contains(" for ") -> text.substringAfter(" for ").trim()
-            else -> text.substringAfter("set alarm").trim()
-        }
-
-        val isPm = Regex("\\b(pm|p\\s+m|evening|night|afternoon)\\b").containsMatchIn(afterFor)
-        val isAm = Regex("\\b(am|a\\s+m|morning)\\b").containsMatchIn(afterFor)
-
-        val cleaned = afterFor
-            .replace(Regex("\\b(o'clock|oclock|clock|am|pm|a\\s+m|p\\s+m|in|the|morning|evening|night|afternoon)\\b"), " ")
-            .replace(":", " ")
-            .trim()
-
-        val tokens = cleaned.split(Regex("\\s+")).filter { it.isNotBlank() }
-        val numbers = mutableListOf<Int>()
-        var i = 0
-        while (i < tokens.size) {
-            val digit = tokens[i].toIntOrNull()
-            if (digit != null) {
-                numbers.add(digit)
-                i++
-                continue
-            }
-
-            val wordVal = NUMBER_WORDS[tokens[i]]
-            if (wordVal != null) {
-                // Combine tens + ones like "twenty five" or "forty five"
-                if (wordVal in listOf(20, 30, 40, 50) && i + 1 < tokens.size) {
-                    val ones = NUMBER_WORDS[tokens[i + 1]]
-                    if (ones != null && ones in 1..9) {
-                        numbers.add(wordVal + ones)
-                        i += 2
-                        continue
-                    }
-                }
-                numbers.add(wordVal)
-            }
-            i++
-        }
-
-        if (numbers.isEmpty()) return null
-
-        var hour = numbers[0]
-        val minute = if (numbers.size >= 2 && numbers[1] in 0..59) numbers[1] else 0
-
-        if (isPm && hour in 1..11) {
-            hour += 12
-        } else if (isAm && hour == 12) {
-            hour = 0
-        }
-
-        if (hour !in 0..23) return null
-        return hour to minute
     }
 
     private fun normalizeAppText(input: String): String =
@@ -601,6 +669,7 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
             when (utteranceId) {
                 UTTERANCE_WAKE -> {
                     assistantState = AssistantState.LISTENING
+                    lastPartialText = ""
                     _statusText.value = "Listening for command…"
                     resumeMic(resetRecognizer = true)
                     startListeningTimeout()
@@ -608,6 +677,9 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
                 else -> {
                     listeningTimeoutJob?.cancel()
                     listeningTimeoutJob = null
+                    partialStableJob?.cancel()
+                    partialStableJob = null
+                    lastPartialText = ""
                     assistantState = AssistantState.IDLE
                     _statusText.value = IDLE_STATUS
                     resumeMic(resetRecognizer = true)
@@ -622,6 +694,9 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
             delay(LISTENING_TIMEOUT_MS)
             if (assistantState == AssistantState.LISTENING && !isSpeaking) {
                 Log.i(TAG, "Listening timeout reached; returning to IDLE.")
+                partialStableJob?.cancel()
+                partialStableJob = null
+                lastPartialText = ""
                 assistantState = AssistantState.IDLE
                 _statusText.value = IDLE_STATUS
             }
@@ -675,8 +750,14 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
     }
 
     override fun onDestroy() {
+        partialStableJob?.cancel()
+        partialStableJob = null
+
         listeningTimeoutJob?.cancel()
         listeningTimeoutJob = null
+
+        llmInitJob?.cancel()
+        llmInitJob = null
 
         initJob?.cancel()
         initJob = null
@@ -684,6 +765,9 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
         isTtsReady = false
         isSpeaking = false
         assistantState = AssistantState.IDLE
+
+        llmInference?.close()
+        llmInference = null
 
         tts?.apply {
             stop()
@@ -801,50 +885,39 @@ class VoskForegroundService : Service(), RecognitionListener, TextToSpeech.OnIni
         private const val MODEL_TARGET_DIR = "model"
         private const val SAMPLE_RATE = 16000.0f
 
-        private const val WAKE_WORD = "hey bro"
-        private const val IDLE_STATUS = "Listening offline for \"hey bro\"…"
-        private const val LISTENING_TIMEOUT_MS = 6000L
+        const val LLM_MODEL_FILENAME = "llm_model.task"
+
+        private val WAKE_WORD_VARIANTS = listOf(
+            "hola amigo",
+            "ola amigo",
+            "hola a me go",
+            "hello amigo",
+            "hola me go"
+        )
+
+        private const val IDLE_STATUS = "Say 'Hola Amigo' to activate"
+        private const val LISTENING_TIMEOUT_MS = 7000L
+        private const val STABLE_PARTIAL_DELAY_MS = 900L
+        private const val COMMAND_COOLDOWN_MS = 1500L
         private const val BEEP_DURATION_MS = 150
         private const val UTTERANCE_WAKE = "utterance_wake"
         private const val UTTERANCE_RESPONSE = "utterance_response"
 
-        private val NUMBER_WORDS = mapOf(
-            "zero" to 0,
-            "oh" to 0,
-            "one" to 1,
-            "two" to 2,
-            "to" to 2,
-            "too" to 2,
-            "three" to 3,
-            "four" to 4,
-            "five" to 5,
-            "six" to 6,
-            "seven" to 7,
-            "eight" to 8,
-            "nine" to 9,
-            "ten" to 10,
-            "eleven" to 11,
-            "twelve" to 12,
-            "thirteen" to 13,
-            "fourteen" to 14,
-            "fifteen" to 15,
-            "sixteen" to 16,
-            "seventeen" to 17,
-            "eighteen" to 18,
-            "nineteen" to 19,
-            "twenty" to 20,
-            "thirty" to 30,
-            "forty" to 40,
-            "fifty" to 50
-        )
-
         const val ACTION_START = "com.example.voskassistant.ACTION_START"
         const val ACTION_STOP = "com.example.voskassistant.ACTION_STOP"
+        const val ACTION_RELOAD_MODEL = "com.example.voskassistant.ACTION_RELOAD_MODEL"
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
         private val _statusText = MutableStateFlow("Assistant is stopped")
         val statusText: StateFlow<String> = _statusText.asStateFlow()
+
+        private val _aiBrainReady = MutableStateFlow(false)
+        val aiBrainReady: StateFlow<Boolean> = _aiBrainReady.asStateFlow()
+
+        fun setAiBrainReadyFlag(ready: Boolean) {
+            _aiBrainReady.value = ready
+        }
     }
 }

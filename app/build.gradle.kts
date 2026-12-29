@@ -49,6 +49,9 @@ dependencies {
     // Offline speech recognition
     implementation("com.alphacephei:vosk-android:0.3.47")
 
+    // Offline on-device LLM inference
+    implementation("com.google.mediapipe:tasks-genai:0.10.22")
+
     // Kotlin coroutines for background work
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 }
